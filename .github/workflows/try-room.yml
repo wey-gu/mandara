@@ -1,0 +1,129 @@
+name: Trial release build
+on:
+  push:
+    branches: [try/release-build-room]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build-freebsd:
+    name: Build x86_64-unknown-freebsd
+    permissions:
+      contents: read
+    timeout-minutes: 150
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: x86_64-unknown-freebsd
+      # When this release leaves download.freebsd.org it is still served,
+      # unchanged, by the archive host; the hash below vouches for both.
+      FREEBSD_RELEASE: 14.4-RELEASE
+      FREEBSD_BASE_SHA256: 769f60a6eea2938ad6b7943cfbcc17dfaf7d1f7ba59a32b869a00349302df853
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cross toolchain
+        run: |
+          # Ubuntu's mirrors sometimes stop resolving for a few minutes: retry
+          # the whole update + install with growing pauses (up to ~5 min).
+          for attempt in 1 2 3 4 5 6; do
+            sudo apt-get -o Acquire::Retries=3 update -qq && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang lld llvm pkg-config xz-utils && break
+            [ "$attempt" = 6 ] && exit 1
+            echo "apt-get failed (attempt $attempt); retrying in $((attempt * 20)) s"
+            sleep $((attempt * 20))
+          done
+          clang --version | head -n 1
+          ld.lld --version
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-freebsd
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-x86_64-unknown-freebsd
+
+      - uses: ./.github/actions/lto-swap
+
+      # Only the headers, the C runtime and the shared libraries are kept.
+      # pkg-config reads the system root's own files, so no Linux library
+      # can leak into the link.
+      - name: FreeBSD system root
+        run: |
+          base="$RUNNER_TEMP/base.txz"
+          curl --proto '=https' -fsSL --retry 5 -o "$base" "https://download.freebsd.org/releases/amd64/$FREEBSD_RELEASE/base.txz" \
+            || curl -fsSL --retry 5 -o "$base" "http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/amd64/$FREEBSD_RELEASE/base.txz"
+          echo "$FREEBSD_BASE_SHA256  $base" | sha256sum -c -
+          sysroot="$RUNNER_TEMP/freebsd-sysroot"
+          mkdir -p "$sysroot"
+          tar -xJf "$base" -C "$sysroot" --warning=no-unknown-keyword ./lib ./usr/lib ./usr/include ./usr/libdata/pkgconfig
+          rm -f "$base"
+          clang_target="x86_64-unknown-freebsd${FREEBSD_RELEASE%%.*}"
+          flags="--target=$clang_target --sysroot=$sysroot"
+          {
+            echo "CC_x86_64_unknown_freebsd=clang"
+            echo "CXX_x86_64_unknown_freebsd=clang++"
+            echo "AR_x86_64_unknown_freebsd=llvm-ar"
+            echo "CFLAGS_x86_64_unknown_freebsd=$flags"
+            echo "CXXFLAGS_x86_64_unknown_freebsd=$flags"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER=clang"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS=-C link-arg=--target=$clang_target -C link-arg=--sysroot=$sysroot -C link-arg=-fuse-ld=lld"
+            echo "PKG_CONFIG_ALLOW_CROSS=1"
+            echo "PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_freebsd=$sysroot"
+            echo "PKG_CONFIG_LIBDIR_x86_64_unknown_freebsd=$sysroot/usr/libdata/pkgconfig"
+            echo "PKG_CONFIG_PATH_x86_64_unknown_freebsd="
+            # fontconfig isn't part of FreeBSD's base system: font-kit opens
+            # it at run time, like the Wayland and Vulkan libraries.
+            echo "RUST_FONTCONFIG_DLOPEN=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Build (release, fat LTO, fingerprinted)
+        run: |
+          # Leaves the runner its own memory (a tag from before this has no limit).
+          if [ -n "${LTO_CGROUP:-}" ]; then echo $$ | sudo tee "$LTO_CGROUP/cgroup.procs" >/dev/null; fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo run --locked --quiet -p xtask -- build --target "$TARGET" --out dist --no-readme
+          { echo '```toml'; cat dist/*.build.toml; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The binaries can't run here, so their ELF headers and libraries are
+      # checked instead: FreeBSD executables (the shell and every companion)
+      # that need nothing beyond the base system, and never X11.
+      - name: Linked libraries
+        run: |
+          for bin in target/"$TARGET"/release/mandara target/"$TARGET"/release/mandara-agent target/"$TARGET"/release/mandara-wallgen target/"$TARGET"/release/mandara-boot-look; do
+            echo "$bin"
+            readelf -h "$bin" | grep -E 'OS/ABI: +UNIX - FreeBSD'
+            needed="$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
+            printf '%s\n' "$needed"
+            unexpected="$(printf '%s\n' "$needed" | grep -vxE 'libc\.so\.7|libthr\.so\.3|libm\.so\.5|libgcc_s\.so\.1' || true)"
+            if [ -n "$unexpected" ]; then
+              echo "::error::$bin links more than FreeBSD's base system: $unexpected"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: failed-x86_64-unknown-freebsd
+          path: |
+            target/x86_64-unknown-freebsd/release/mandara
+            target/x86_64-unknown-freebsd/release/mandara-agent
+            target/x86_64-unknown-freebsd/release/mandara-wallgen
+            target/x86_64-unknown-freebsd/release/mandara-boot-look
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Tarball
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo xtask dist --target "$TARGET" --out dist
+
+      - name: Memory the build used
+        if: always()
+        run: |
+          free -h; for f in memory.max memory.peak memory.swap.peak memory.events; do echo "$f"; sudo cat "$LTO_CGROUP/$f" || true; done
